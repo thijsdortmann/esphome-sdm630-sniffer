@@ -1,0 +1,149 @@
+# Reads an Eastron SDM630 that another device (here a Growatt inverter) already polls.
+# Listens only. Needs ESPHome 2026.11 or newer, no custom component.
+substitutions:
+  device_name: sdm630-sniffer
+  friendly: SDM630 Sniffer
+  meter_address: "2"
+
+esphome:
+  name: ${device_name}
+  friendly_name: ${friendly}
+
+# LilyGO T-PoE-Pro (ESP32-WROVER-E, LAN8720A, isolated MAX13487E RS485)
+esp32:
+  board: esp32dev
+  framework:
+    type: arduino
+
+logger:
+  level: INFO
+
+api:
+
+ota:
+  - platform: esphome
+
+ethernet:
+  type: LAN8720
+  mdc_pin: GPIO23
+  mdio_pin: GPIO18
+  clk:
+    pin: GPIO0
+    mode: CLK_OUT
+  phy_addr: 0
+  power_pin: GPIO5  # PHY reset line
+
+# The MAX13487E switches direction by itself. TX is set only so the pin idles high.
+uart:
+  id: uart_modbus
+  rx_pin: GPIO32
+  tx_pin: GPIO33
+  baud_rate: 9600
+  stop_bits: 1
+  rx_buffer_size: 512
+
+# A server hub with no devices of its own never answers, it only follows the traffic.
+modbus:
+  id: bus
+  uart_id: uart_modbus
+  role: server
+
+modbus_monitor:
+  modbus_id: bus
+  on_response:
+    - lambda: |-
+        // Function 0x04 = input registers, where the SDM630 keeps its measurements.
+        if (address != ${meter_address} || request.size() < 5 || request[0] != 0x04 || response[0] != 0x04)
+          return;
+        const uint16_t start = encode_uint16(request[1], request[2]);
+        const uint16_t count = encode_uint16(request[3], request[4]);
+        if (response.size() != 2u + count * 2u)
+          return;  // not the reply to this request
+
+        // Every value is a big-endian float in two registers. NAN = not in this reply.
+        auto read = [&](uint16_t reg) -> float {
+          if (reg < start || reg + 2 > start + count)
+            return NAN;
+          const uint8_t *p = &response[2 + (reg - start) * 2];
+          return bit_cast<float>(encode_uint32(p[0], p[1], p[2], p[3]));
+        };
+        auto publish = [](sensor::Sensor *sensor, float value) {
+          if (std::isfinite(value))
+            sensor->publish_state(value);
+        };
+
+        publish(id(l1_voltage), read(0x0000));
+        publish(id(l2_voltage), read(0x0002));
+        publish(id(l3_voltage), read(0x0004));
+        publish(id(l1_current), read(0x0006));
+        publish(id(l2_current), read(0x0008));
+        publish(id(l3_current), read(0x000A));
+        publish(id(l1_power), read(0x000C));
+        publish(id(l2_power), read(0x000E));
+        publish(id(l3_power), read(0x0010));
+        publish(id(total_power), read(0x0034));
+        publish(id(import_active_energy), read(0x0048));
+        publish(id(export_active_energy), read(0x004A));
+
+        // The meter reports current without a sign. Take it from the power: negative = export.
+        auto publish_signed = [&](sensor::Sensor *sensor, float current, float power) {
+          if (std::isfinite(power))
+            publish(sensor, std::copysign(current, power));
+        };
+        publish_signed(id(l1_signed_current), read(0x0006), read(0x000C));
+        publish_signed(id(l2_signed_current), read(0x0008), read(0x000E));
+        publish_signed(id(l3_signed_current), read(0x000A), read(0x0010));
+
+.voltage: &voltage
+  platform: template
+  update_interval: never
+  unit_of_measurement: V
+  accuracy_decimals: 1
+  device_class: voltage
+  state_class: measurement
+  filters:
+    - throttle: 1s
+.current: &current
+  platform: template
+  update_interval: never
+  unit_of_measurement: A
+  accuracy_decimals: 2
+  device_class: current
+  state_class: measurement
+  filters:
+    - throttle: 1s
+.power: &power
+  platform: template
+  update_interval: never
+  unit_of_measurement: W
+  accuracy_decimals: 0
+  device_class: power
+  state_class: measurement
+  filters:
+    - throttle: 1s
+.energy: &energy
+  platform: template
+  update_interval: never
+  unit_of_measurement: kWh
+  accuracy_decimals: 3
+  device_class: energy
+  state_class: total_increasing
+  filters:
+    - throttle: 60s
+
+sensor:
+  - { <<: *voltage, id: l1_voltage, name: "L1 Voltage" }
+  - { <<: *voltage, id: l2_voltage, name: "L2 Voltage" }
+  - { <<: *voltage, id: l3_voltage, name: "L3 Voltage" }
+  - { <<: *current, id: l1_current, name: "L1 Current" }
+  - { <<: *current, id: l2_current, name: "L2 Current" }
+  - { <<: *current, id: l3_current, name: "L3 Current" }
+  - { <<: *current, id: l1_signed_current, name: "L1 Signed Current" }
+  - { <<: *current, id: l2_signed_current, name: "L2 Signed Current" }
+  - { <<: *current, id: l3_signed_current, name: "L3 Signed Current" }
+  - { <<: *power, id: l1_power, name: "L1 Power" }
+  - { <<: *power, id: l2_power, name: "L2 Power" }
+  - { <<: *power, id: l3_power, name: "L3 Power" }
+  - { <<: *power, id: total_power, name: "Total Power" }
+  - { <<: *energy, id: import_active_energy, name: "Import Active Energy" }
+  - { <<: *energy, id: export_active_energy, name: "Export Active Energy" }
